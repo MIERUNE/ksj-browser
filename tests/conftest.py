@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import json
 import os
 import re
@@ -257,9 +257,9 @@ def sample_catalog(tmp_path, monkeypatch):
 @pytest.fixture
 def dialogs(processing_provider, monkeypatch):
     # pytest-qgisのifaceスタブにはbrowserModelがない。標準パネルをヘッドレスで作る。
-    monkeypatch.setattr(
-        importlib.import_module("processing.gui.ParametersPanel"), "iface", None
-    )
+    # QGIS 4.4 以降はパネルが C++ に移行している。
+    if importlib.util.find_spec("processing.gui.ParametersPanel") is not None:
+        monkeypatch.setattr("processing.gui.ParametersPanel.iface", None)
     opened = []
 
     def create(name):

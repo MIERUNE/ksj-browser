@@ -6,13 +6,20 @@ from qgis.PyQt.QtWidgets import QComboBox
 from tests.helpers import make_vector, make_raster, point_file
 
 
+def get_wrappers(dialog):
+    wrappers = dialog.mainWidget().wrappers
+    if callable(wrappers):  # QGIS 4.4 以降は辞書属性からリストを返すメソッドに変更。
+        return {w.parameterDefinition().name(): w for w in wrappers()}
+    return wrappers
+
+
 def set_value(wrapper, value):
     wrapper.setParameterValue(value, QgsProcessingContext())
 
 
 def test_dataset_names_and_dependent_choices(dialogs, sample_catalog):
     dialog = dialogs("list_resources")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     dataset = wrappers["DATASET_ID"].widget
     assert isinstance(dataset, QComboBox)
     assert "ダム" in dataset.itemText(dataset.findData("dams"))
@@ -34,7 +41,7 @@ def test_dataset_names_and_dependent_choices(dialogs, sample_catalog):
 
 def test_search_category_and_edition_choices(dialogs, sample_catalog):
     dialog = dialogs("search_datasets")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     category = wrappers["CATEGORY"].widget
     edition = wrappers["EDITION"].widget
     assert category.findData("水域") >= 0
@@ -48,7 +55,7 @@ def test_resource_filters_choose_stable_id_and_restore(
     from ksj.local_storage import url_key
 
     dialog = dialogs("download_resource")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     set_value(wrappers["DATASET_ID"], "dams")
     set_value(wrappers["DIRECTORY"], str(tmp_path))
     chooser = wrappers["RESOURCE_ID"].widget
@@ -73,7 +80,7 @@ def test_resource_filters_choose_stable_id_and_restore(
 def test_file_picker_discovers_layer_and_sets_provider(dialogs, tmp_path):
     path = point_file(tmp_path)
     dialog = dialogs("load_layer")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     chooser = wrappers["SOURCE"].widget
     chooser.file.setFilePath(str(path))
     assert chooser.layers.count() == 1
@@ -87,7 +94,7 @@ def test_file_picker_discovers_layer_and_sets_provider(dialogs, tmp_path):
 def test_empty_or_invalid_file_clears_source(dialogs, tmp_path):
     path = point_file(tmp_path)
     dialog = dialogs("load_layer")
-    wrapper = dialog.mainWidget().wrappers["SOURCE"]
+    wrapper = get_wrappers(dialog)["SOURCE"]
     chooser = wrapper.widget
     chooser.file.setFilePath(str(path))
     chooser.file.setFilePath(str(tmp_path / "missing.geojson"))
@@ -101,7 +108,7 @@ def test_empty_or_invalid_file_clears_source(dialogs, tmp_path):
 def test_missing_saved_sublayer_does_not_select_another_layer(dialogs, tmp_path):
     path = point_file(tmp_path)
     dialog = dialogs("load_layer")
-    wrapper = dialog.mainWidget().wrappers["SOURCE"]
+    wrapper = get_wrappers(dialog)["SOURCE"]
     set_value(wrapper, str(path) + "|layername=deleted-layer")
     assert not wrapper.parameterValue()
     assert "選び直し" in wrapper.widget.status.text()
@@ -171,12 +178,20 @@ def test_same_dataset_label_still_refreshes_dependents(
     original["datasets"][1] = {**original["datasets"][0], "id": "old-dams"}
     monkeypatch.setattr(catalog, "load_index", lambda: original)
     dialog = dialogs("list_resources")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     combo = wrappers["DATASET_ID"].widget
     combo.setCurrentIndex(combo.findData("dams"))
     assert wrappers["YEAR"].widget.findData("2024年") >= 0
     combo.setCurrentIndex(combo.findData("old-dams"))
     assert wrappers["YEAR"].widget.findData("2024年") < 0
+
+
+def test_open_dialogs_keep_independent_choices(dialogs, sample_catalog):
+    first = get_wrappers(dialogs("list_resources"))
+    second = get_wrappers(dialogs("list_resources"))
+    set_value(first["DATASET_ID"], "dams")
+    assert first["YEAR"].widget.findData("2024年") >= 0
+    assert second["YEAR"].widget.findData("2024年") == -1
 
 
 def test_gui_configuration_does_not_change_registry_or_batch(dialogs):
@@ -191,7 +206,7 @@ def test_gui_configuration_does_not_change_registry_or_batch(dialogs):
 
 def test_partial_dataset_text_clears_previous_resource(dialogs, sample_catalog):
     dialog = dialogs("download_resource")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     set_value(wrappers["DATASET_ID"], "dams")
     wrappers["RESOURCE_ID"].widget.files.setCurrentIndex(1)
     wrappers["DATASET_ID"].widget.setEditText("ダ")
@@ -203,7 +218,7 @@ def test_missing_year_can_be_selected_separately_from_all(dialogs, sample_catalo
     from ksj.local_storage import url_key
 
     dialog = dialogs("download_resource")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     set_value(wrappers["DATASET_ID"], "dams")
     chooser = wrappers["RESOURCE_ID"].widget
     chooser.year.select("")
@@ -216,7 +231,7 @@ def test_sublayer_restore_and_raster_provider(dialogs, tmp_path):
     package = make_vector(tmp_path / "source.gpkg", ("dams", "stations"))
     raster = make_raster(tmp_path / "height.tif")
     dialog = dialogs("load_layer")
-    wrappers = dialog.mainWidget().wrappers
+    wrappers = get_wrappers(dialog)
     chooser = wrappers["SOURCE"].widget
     chooser.file.setFilePath(str(package))
     assert chooser.layers.count() == 2
@@ -231,14 +246,18 @@ def test_sublayer_restore_and_raster_provider(dialogs, tmp_path):
     assert dialog.createProcessingParameters()["PROVIDER"] == "gdal"
 
 
-def test_custom_widget_subclasses_available_processing_base(dialogs):
-    """QGIS 4.2 の AlgorithmWidget と 4.0 以前の AlgorithmDialog のどちらでも画面を作れる。"""
-    from ksj.processing_widgets import AlgorithmWidgetBase, CatalogAlgorithmWidget
+def test_all_algorithms_open_with_catalog_widgets(dialogs, processing_provider):
+    """全ツールで選択欄が標準のテキスト入力に戻らず、画面を開ける。"""
+    from ksj.processing_widgets import (
+        CHOICES,
+        CatalogAlgorithmWidget,
+        CatalogWidgetWrapper,
+    )
 
-    dialog = dialogs("search_datasets")
-    assert isinstance(dialog, CatalogAlgorithmWidget)
-    assert isinstance(dialog, AlgorithmWidgetBase)
-    assert AlgorithmWidgetBase.__module__ in {
-        "processing.gui.algorithm_widget",
-        "processing.gui.AlgorithmDialog",
-    }
+    for algorithm in processing_provider.algorithms():
+        dialog = dialogs(algorithm.name())
+        assert isinstance(dialog, CatalogAlgorithmWidget)
+        wrappers = get_wrappers(dialog)
+        for parameter in algorithm.parameterDefinitions():
+            if parameter.name() in CHOICES:
+                assert isinstance(wrappers[parameter.name()], CatalogWidgetWrapper)

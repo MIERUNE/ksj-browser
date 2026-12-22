@@ -28,6 +28,8 @@ from qgis.PyQt.QtWidgets import (
     QDialogButtonBox,
     QInputDialog,
     QListWidget,
+    QMessageBox,
+    QWidget,
 )
 
 from ksj import catalog, catalog_browser, local_storage, mesh_index, temporary_files
@@ -41,6 +43,7 @@ from tests.helpers import (
     message_log_signal,
     mock_download,
     point_file,
+    point_geojson,
     pump_until,
     shapefile_entries,
     stored_in,
@@ -88,6 +91,96 @@ def wait_for_loads(app):
     pump_until(app, lambda: not mesh_index._pending, timeout=10)
 
 
+def test_secondary_mesh_year_and_region_index(qgis_app, qgis_new_project):
+    code = "533945"
+    resources = [
+        {
+            "region": region,
+            "url": f"https://example.org/{number}.zip",
+            "filename": f"{number}.zip",
+            "mesh_members": {code: f"{code}/part.shp"},
+        }
+        for number, region in enumerate(["東京", "埼玉"])
+    ]
+    parent = QgsDataCollectionItem(None, "地形情報", "/terrain")
+    year = catalog_browser.KsjResourceGroupItem(
+        parent, "2025年", "/terrain/year", resources, ("region",), dimension="year"
+    )
+    action, tokyo, _ = year.createChildren()
+    assert action.name() == catalog_browser.MESH_INDEX_LABEL
+    assert tokyo.createChildren()[0].name() == action.name()
+    assert not loaded_layers()
+    action.handleDoubleClick()
+    (index,) = loaded_layers()
+    (feature,) = index.getFeatures()
+    assert feature["mesh_code"] == code
+    assert feature["file_count"] == 2
+    bounds = feature.geometry().boundingBox()
+    assert (
+        bounds.xMinimum(),
+        bounds.yMinimum(),
+        bounds.xMaximum(),
+        bounds.yMaximum(),
+    ) == pytest.approx((139.625, 35 + 2 / 3, 139.75, 35.75))
+    tokyo.actions(None)[0].trigger()
+    (regional,) = loaded_layers(index)
+    assert "地形情報 2025年 東京" in regional.name()
+    (feature,) = regional.getFeatures()
+    assert feature["file_count"] == 1
+    (record,) = json.loads(feature["resources"])
+    assert record["member"] == f"{code}/part.shp"
+    assert "mesh_members" not in record
+
+
+def test_secondary_mesh_loads_only_selected_member(
+    qgis_app, qgis_new_project, http_data, tmp_path, storage_settings
+):
+    QgsSettings().setValue(local_storage.MODE_KEY, "save")
+    members = {code: f"data/{code}/{code}.geojson" for code in ("533945", "533946")}
+    first, second = members
+    http_data.update(
+        range_support=True,
+        body=zip_bytes(
+            [
+                (members[first], point_geojson(first)),
+                ("unused.bin", b"x" * 500_000),
+                (members[second], point_geojson(second)),
+            ]
+        ),
+    )
+    resource = {
+        "url": http_data["url"],
+        "filename": "data.zip",
+        "mesh_members": members,
+    }
+    index = mesh_index.add_mesh_index("地形", [resource])
+    assert not http_data["requests"]
+    project = QgsProject.instance()
+    index_id = index.id()
+    project_path = tmp_path / "secondary.qgz"
+    assert project.write(str(project_path))
+    project.clear()
+    assert project.read(str(project_path))
+    index = project.mapLayer(index_id)
+    assert index.isValid() and mesh_index.is_index_layer(index)
+    assert not http_data["requests"]
+    ids = {f["mesh_code"]: f.id() for f in index.getFeatures()}
+    for code in [first, second]:
+        mesh_index.load_mesh(index.id(), ids[code])
+        wait_for_loads(qgis_app)
+        assert any(
+            next(layer.getFeatures())["name"] == code for layer in loaded_layers(index)
+        )
+        if code == first:
+            assert len(loaded_layers(index)) == 1
+            assert not list(tmp_path.rglob(f"{second}.geojson"))
+    assert http_data["ranges"] and all(http_data["ranges"])
+    assert http_data["bytes_sent"] < len(http_data["body"])
+    mesh_index.load_mesh(index.id(), ids[first])
+    assert not mesh_index._pending
+    assert len(loaded_layers(index)) == 2
+
+
 def loaded_layers(exclude=None):
     """プロジェクトのレイヤーを、指定したレイヤーを除いて名前順に並べる。"""
     return sorted(
@@ -118,6 +211,23 @@ def ksj_messages(qgis_app):
     received.connect(record)
     yield messages
     received.disconnect(record)
+
+
+@pytest.fixture
+def mesh_warnings(qgis_app, monkeypatch):
+    parent = QWidget()
+    messages = []
+
+    def acknowledge(dialog):
+        assert dialog.parent() is parent
+        assert dialog.icon() == QMessageBox.Icon.Warning
+        messages.append(dialog.text() + "\n" + dialog.informativeText())
+        return QMessageBox.StandardButton.Ok
+
+    monkeypatch.setattr(mesh_index, "main_window", lambda: parent)
+    monkeypatch.setattr(QMessageBox, "exec", acknowledge)
+    yield messages
+    parent.deleteLater()
 
 
 @pytest.fixture
@@ -699,8 +809,46 @@ def test_format_dialog_selects_exact_resource_or_cancels(
         assert not data
 
 
+@pytest.mark.parametrize(
+    ("records", "reason"),
+    [([], "配布データがありません"), ([{}], "索引を作り直してください")],
+)
+def test_mesh_without_distribution_stops_before_download(
+    qgis_new_project, monkeypatch, mesh_warnings, records, reason
+):
+    monkeypatch.setattr(mesh_index, "mesh_groups", lambda resources: {"5339": records})
+    index = mesh_index.add_mesh_index("道路", [])
+    mesh_index.load_mesh(index.id(), next(index.getFeatures()).id())
+    (message,) = mesh_warnings
+    assert "5339" in message and reason in message
+    assert not mesh_index._pending
+
+
+@pytest.mark.parametrize("status", [404, 410, 200])
+def test_missing_secondary_data_explains_failure(
+    qgis_app, qgis_new_project, http_data, mesh_warnings, status
+):
+    # 200 の場合は配布 ZIP 自体はあるが、指定した区画は収録されていない。
+    http_data.update(status=status, range_support=True)
+    resource = {
+        "url": http_data["url"],
+        "filename": "data.zip",
+        "mesh_members": {"533945": "533945/missing.shp"},
+    }
+    index = mesh_index.add_mesh_index("地形", [resource])
+    mesh_index.load_mesh(index.id(), next(index.getFeatures()).id())
+    wait_for_loads(qgis_app)
+    (message,) = mesh_warnings
+    assert "533945" in message and "missing.shp" in message
+    assert "見つかりません" in message
+    assert "部分取得に対応していない" not in message
+    if status != 200:
+        assert f"HTTP {status}" in message
+    assert not loaded_layers(index)
+
+
 def test_failure_is_reported_and_allows_retry(
-    qgis_app, qgis_new_project, tmp_path, monkeypatch, ksj_messages
+    qgis_app, qgis_new_project, tmp_path, monkeypatch, ksj_messages, mesh_warnings
 ):
     resource = local_resource(tmp_path, monkeypatch, ("one",))
     index = mesh_index.add_mesh_index("道路", [resource])
@@ -714,10 +862,15 @@ def test_failure_is_reported_and_allows_retry(
     wait_for_loads(qgis_app)
     assert len(QgsProject.instance().mapLayers()) == 1
     assert any("テスト用の接続失敗" in message for message in ksj_messages)
+    (message,) = mesh_warnings
+    assert "5339" in message and "data.zip" in message
+    assert "テスト用の接続失敗" in message
+    assert "見つかりません" not in message
     monkeypatch.setattr(mesh_index, "scan_resource", scanner)
     mesh_index.load_mesh(index.id(), next(index.getFeatures()).id())
     wait_for_loads(qgis_app)
     assert len(QgsProject.instance().mapLayers()) == 2
+    assert len(mesh_warnings) == 1
 
 
 @pytest.mark.parametrize("remove_index", [False, True])
@@ -954,10 +1107,10 @@ def pending_temporary_result(qgis_new_project, temp_root):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["cancel", "removed", "stale", "error", "empty", "invalid"]
+    "outcome", ["cancel", "removed", "stale", "error", "empty", "invalid", "aborted"]
 )
 def test_temporary_mode_discards_unused_workspace(
-    qgis_app, pending_temporary_result, temp_root, outcome
+    qgis_app, pending_temporary_result, temp_root, outcome, mesh_warnings
 ):
     index, task, workspace, path = pending_temporary_result
     layer_id, url = index.id(), MESH_RESOURCE["url"]
@@ -972,6 +1125,8 @@ def test_temporary_mode_discards_unused_workspace(
         mesh_index._pending[url] = replacement
     elif outcome == "error":
         exception = RuntimeError("テスト用の取得失敗")
+    elif outcome == "aborted":
+        exception = local_storage.DownloadCanceled("中止")
     elif outcome == "empty":
         result = None
     elif outcome == "invalid":
@@ -979,6 +1134,7 @@ def test_temporary_mode_discards_unused_workspace(
     mesh_index.finish_loading(
         task, layer_id, url, exception, result, mode="temporary", workspace=workspace
     )
+    assert len(mesh_warnings) == (1 if outcome in {"error", "invalid"} else 0)
     assert not workspaces(temp_root)
     assert len(QgsProject.instance().mapLayers()) == (0 if outcome == "removed" else 1)
     if outcome == "stale":

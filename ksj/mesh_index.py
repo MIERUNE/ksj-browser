@@ -1,6 +1,7 @@
 """配布メッシュの索引と、地物アクションからのデータ読み込み。"""
 
 import json
+from functools import partial
 from os.path import commonpath
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QVBoxLayout,
 )
 
@@ -38,13 +40,15 @@ from . import (
     encoding_check,
     kumoy_upload,
     local_storage,
+    remote_zip,
     survey,
     temporary_files,
     zip_scanner,
 )
-from .messages import main_window, notify
+from .messages import log_message, main_window, notify
 
 INDEX_PROPERTY = "ksj/mesh_index"
+INDEX_FILENAME = "ksj-mesh.geojson"
 RESOURCE_PROPERTY = "ksj/resource_url"
 _pending = {}
 ALREADY_ADDED_MESSAGE = "この配布ファイルは追加済みです。"
@@ -109,18 +113,42 @@ class MeshIndexAction(QgsMapLayerAction):
 def mesh_groups(resources):
     groups = {}
     for resource in resources:
+        if resource.get("mesh_members"):
+            # 全国索引では同じZIPが多数の地物に現れる。目次全体やZIP全体の容量を複製しない。
+            record = {
+                key: resource[key]
+                for key in (
+                    "url",
+                    "filename",
+                    "region",
+                    "year",
+                    "format",
+                    "resource_id",
+                )
+                if key in resource
+            }
+            for code, member in resource["mesh_members"].items():
+                groups.setdefault(code, {})[resource["url"]] = {
+                    **record,
+                    "member": member,
+                }
+            continue
         code = catalog.mesh_code(resource)
         if code:
-            group = groups.setdefault(code, [])
-            if not any(r["url"] == resource["url"] for r in group):
-                group.append(resource)
-    return groups
+            groups.setdefault(code, {}).setdefault(resource["url"], resource)
+    return {code: list(records.values()) for code, records in groups.items()}
 
 
 def mesh_feature(code, records):
-    """1次メッシュ番号から世界測地系の概略範囲を求める。"""
-    west, south = 100 + int(code[2:]), int(code[:2]) * 2 / 3
-    east, north = west + 1, south + 2 / 3
+    """2次メッシュは1次を南西から北・東へそれぞれ8等分する。"""
+    west, south = 100 + int(code[2:4]), int(code[:2]) * 2 / 3
+    width, height = 1, 2 / 3
+    if len(code) == 6:
+        width /= 8
+        height /= 8
+        south += int(code[4]) * height
+        west += int(code[5]) * width
+    east, north = west + width, south + height
     return {
         "type": "Feature",
         "properties": {
@@ -170,22 +198,27 @@ def style_index_layer(layer):
     layer.setDisplayExpression('"mesh_code"')
     metadata = layer.metadata()
     metadata.setAbstract(
-        "配布がある1次メッシュの位置を示す索引です。地物アクションでクリックしてデータを追加できます。"
+        "収録されているメッシュの位置を示す索引です。地物アクションでクリックしてデータを追加できます。"
         "範囲は世界測地系の概略位置です。旧日本測地系の配布データの厳密な境界とは異なります。"
     )
     layer.setMetadata(metadata)
 
 
-def create_mesh_index(title, resources):
-    """GUI・プロジェクトへの副作用なしで、GeoJSONを内包した索引を作成する。"""
+def create_mesh_index(title, resources, *, output_path=None):
+    """索引を作成する。大きなGeoJSONはURIに直接入れるとプロジェクト保存が遅くなる。"""
     features = [
         mesh_feature(code, records) for code, records in mesh_groups(resources).items()
     ]
     if not features:
         raise ValueError("メッシュ番号を持つ配布ファイルがありません。")
     source = json.dumps(
-        {"type": "FeatureCollection", "features": features}, ensure_ascii=False
+        {"type": "FeatureCollection", "features": features},
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
+    if output_path is not None:
+        Path(output_path).write_text(source, encoding="utf-8")
+        source = output_path
     options = QgsVectorLayer.LayerOptions()
     options.forceReadOnly = True
     layer = QgsVectorLayer(source, f"{title} — メッシュ索引", "ogr", options)
@@ -197,13 +230,19 @@ def create_mesh_index(title, resources):
 
 
 def add_mesh_index(title, resources):
-    """GeoJSONをデータソースに内包し、別ファイルなしでプロジェクトに保存する。"""
+    """2次メッシュはプロジェクト添付ファイルにし、索引削除時の片付けもQGISに任せる。"""
+    project = QgsProject.instance()
+    attachment = None
     try:
-        layer = create_mesh_index(title, resources)
-    except ValueError as exc:
+        if any(resource.get("mesh_members") for resource in resources):
+            attachment = project.createAttachedFile(INDEX_FILENAME)
+        layer = create_mesh_index(title, resources, output_path=attachment)
+    except (OSError, ValueError) as exc:
+        if attachment:
+            project.removeAttachedFile(attachment)
         notify(str(exc), warning=True)
         return None
-    QgsProject.instance().addMapLayer(layer)
+    project.addMapLayer(layer)
     if utils.iface is not None:
         utils.iface.setActiveLayer(layer)
         utils.iface.actionFeatureAction().trigger()
@@ -217,7 +256,19 @@ def choose_resource(resources, code):
     if len(resources) == 1:
         return resources[0]
     # 同じ形式でも測地系・河川などが違う配布を省略しない。
-    labels = [f"{i + 1}. {catalog.resource_label(r)}" for i, r in enumerate(resources)]
+    if resources[0].get("member"):
+        # 同じ区画の形式を選ぶときは Shapefile を先頭にする。
+        resources = sorted(
+            resources, key=lambda r: not r.get("member", "").lower().endswith(".shp")
+        )
+    labels = []
+    for i, resource in enumerate(resources, 1):
+        region = (
+            f"{resource['region']} ｜ "
+            if resource.get("member") and resource.get("region")
+            else ""
+        )
+        labels.append(f"{i}. {region}{catalog.resource_label(resource)}")
     parent = main_window()
     choice, accepted = QInputDialog.getItem(
         parent,
@@ -230,7 +281,7 @@ def choose_resource(resources, code):
     return resources[labels.index(choice)] if accepted else None
 
 
-def scan_resource(task, url, directory, temporary=None):
+def scan_resource(task, url, directory, temporary=None, *, member=None):
     """ワーカーで取得・展開し、通常ファイルのパスをGUIへ戻す。
 
     temporary（一時ディレクトリのパス）を渡すと、保存先に完成済みデータがある
@@ -241,10 +292,15 @@ def scan_resource(task, url, directory, temporary=None):
         raise ValueError(
             "この形式は直接読み込めません。ブラウザから原本をダウンロードしてください。"
         )
-    local_path = local_storage.obtain_local_data(
-        url, directory, temporary, task.isCanceled, task.setProgress
-    )
-    if suffix == ".zip":
+    if member:
+        local_path = remote_zip.obtain_member(
+            url, member, directory, temporary, task.isCanceled, task.setProgress
+        )
+    else:
+        local_path = local_storage.obtain_local_data(
+            url, directory, temporary, task.isCanceled, task.setProgress
+        )
+    if suffix == ".zip" and not member:
         root = Path(local_path)
         entries = [root / name for name in zip_scanner.supported_entries(local_path)]
     else:
@@ -271,6 +327,10 @@ def scan_resource(task, url, directory, temporary=None):
     if task.isCanceled():
         return None
     if not result:
+        if member and Path(member).suffix.lower() in {".xml", ".gml"}:
+            raise ValueError(
+                "このGMLは直接読み込めません。同じメッシュのシェープ形式またはGeoJSON形式を選んでください。"
+            )
         raise ValueError(
             "直接読み込めるレイヤーがありません。ブラウザから配布ファイルを確認してください。"
         )
@@ -339,12 +399,37 @@ def _is_current(task, layer_id, url):
     )
 
 
+def _show_mesh_error(target, reason):
+    """メッシュを追加できなかった理由を、利用者が閉じるまで表示する。"""
+    message = f"{target}を追加できませんでした。"
+    log_message(f"{message} {reason}", warning=True)
+    parent = main_window()
+    if parent is None:
+        return
+    dialog = QMessageBox(parent)
+    dialog.setWindowTitle("国土数値情報ブラウザ")
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setText(message)
+    dialog.setInformativeText(reason)
+    dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+    dialog.exec()
+    dialog.deleteLater()
+
+
 def finish_loading(
-    task, layer_id, url, exception, result=None, mode="save", workspace=None
+    task,
+    layer_id,
+    url,
+    exception,
+    result=None,
+    mode="save",
+    workspace=None,
+    target="メッシュのデータ",
 ):
     """完了処理を行い、例外時もこのタスクの待機状態を解除する。"""
     try:
-        _finish_loading(task, layer_id, url, exception, result, mode, workspace)
+        _finish_loading(task, layer_id, url, exception, result, mode, workspace, target)
     finally:
         if _pending.get(url) is task:
             _pending.pop(url)
@@ -354,13 +439,15 @@ def _notify_failed(failed):
     notify(f"読み込み失敗: {', '.join(failed)}", warning=True)
 
 
-def _finish_loading(task, layer_id, url, exception, result, mode, workspace):
+def _finish_loading(task, layer_id, url, exception, result, mode, workspace, target):
     """レイヤーを追加する。一時ディレクトリは、レイヤーへ寿命を委ねなければ削除する。"""
     try:
         if not _is_current(task, layer_id, url):
             return
+        if isinstance(exception, local_storage.DownloadCanceled):
+            return
         if exception is not None:
-            notify(f"データを取得できません: {exception}", warning=True)
+            _show_mesh_error(target, str(exception))
             return
         if result is None:
             return
@@ -413,6 +500,9 @@ def _finish_loading(task, layer_id, url, exception, result, mode, workspace):
             encoding_check.apply_detected_encoding(layer)
             layer.setCustomProperty(RESOURCE_PROPERTY, url)
             added.append(layer)
+        if not added:
+            _show_mesh_error(target, f"レイヤーを読み込めません。\n{', '.join(failed)}")
+            return
         project.addMapLayers(added)
         if utils.iface is not None:
             utils.iface.setActiveLayer(index_layer)
@@ -441,11 +531,34 @@ def load_mesh(layer_id, feature_id):
     feature = layer.getFeature(feature_id)
     if not feature.isValid():
         return
-    resource = choose_resource(json.loads(feature["resources"]), feature["mesh_code"])
+    code = feature["mesh_code"]
+    target = f"メッシュ {code} のデータ"
+    try:
+        resources = json.loads(feature["resources"])
+    except (TypeError, ValueError):
+        resources = None
+    if not isinstance(resources, list) or any(
+        not isinstance(item, dict) or not item.get("url") or not item.get("filename")
+        for item in resources
+    ):
+        _show_mesh_error(
+            target, "配布情報を読み取れません。メッシュ索引を作り直してください。"
+        )
+        return
+    if not resources:
+        _show_mesh_error(
+            target,
+            "このメッシュに配布データがありません。別のメッシュを選んでください。",
+        )
+        return
+    resource = choose_resource(resources, code)
     if resource is None:
         return
     url = resource["url"]
-    if url in _pending:
+    member = resource.get("member")
+    # 同じZIPの別区画も続けて選べるように、取得・追加状態はメンバー単位に分ける。
+    key = f"{url}#{member}" if member else url
+    if key in _pending:
         notify("この配布ファイルは読み込み中です。")
         return
     mode = local_storage.loading_mode()
@@ -458,29 +571,37 @@ def load_mesh(layer_id, feature_id):
         else None
     )
     if mode == "save":
-        expected = layer.customProperty(f"ksj/loaded/{url}", [])
-        if expected and set(expected).issubset(loaded_sources(url)):
+        expected = layer.customProperty(f"ksj/loaded/{key}", [])
+        if expected and set(expected).issubset(loaded_sources(key)):
             notify(ALREADY_ADDED_MESSAGE)
             return
         if not directory:
             directory = local_storage.choose_download_directory()
             if not directory:
                 return
-    survey.prompt_for_download(url, directory)
+    survey.prompt_for_download(url, directory, member)
+    name = Path(member).name if member else resource["filename"]
     task = QgsTask.fromFunction(
-        f"KSJ: {resource['filename']}",
-        scan_resource,
+        f"KSJ: {name}",
+        partial(scan_resource, member=member) if member else scan_resource,
         url,
         directory,
         workspace.name if workspace else None,
         on_finished=lambda exception, result=None: finish_loading(
-            task, layer_id, url, exception, result, mode=mode, workspace=workspace
+            task,
+            layer_id,
+            key,
+            exception,
+            result,
+            mode=mode,
+            workspace=workspace,
+            target=f"{target}（{name}）",
         ),
     )
     task.setDependentLayers([layer])
-    _pending[url] = task
+    _pending[key] = task
     QgsApplication.taskManager().addTask(task)
-    notify(f"読み込み中: {resource['filename']}")
+    notify(f"読み込み中: {name}")
 
 
 def cancel_pending():

@@ -414,6 +414,24 @@ def test_mesh_index_filters_and_returns_all_matches_in_background(
     assert set(QgsProject.instance().mapLayers()) == before
 
 
+def test_secondary_index_returns_matching_zip_member(processing_provider, qgis_app):
+    result, context = background(
+        qgis_app,
+        "create_mesh_index",
+        {
+            "DATASET_ID": "gml_datalist_KsjTmplt-G09-2025",
+            "REGION": "東京",
+            "FORMAT": "シェープ",
+        },
+    )
+    layer = context.takeResultLayer(result["OUTPUT"])
+    feature = next(f for f in layer.getFeatures() if f["mesh_code"] == "533945")
+    (record,) = json.loads(feature["resources"])
+    assert record["region"] == "東京"
+    assert record["resource_id"] == local_storage.url_key(record["url"])
+    assert record["member"] == "G09-25_13_SHP/533945/G09-25_533945.shp"
+
+
 def test_mesh_index_without_mesh_resources_is_clear_error(
     processing_provider, sample_catalog
 ):

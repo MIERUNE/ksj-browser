@@ -1,18 +1,57 @@
 """公式HTMLの分類・配布一覧が欠落しないことを検証する。"""
 
 import hashlib
+import io
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import zipfile
 
 from ksj.catalog import resource_label
 from scripts import update_catalog as catalog
 
 
 class CatalogParserTests(unittest.TestCase):
+    def test_mesh_directory_from_zip_tail_is_cached_without_layer_contents(self):
+        url = "https://example.org/data.zip"
+        member = "data/533945/G09-25_533945.shp"
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr(member, b"x" * 4096)
+            archive.writestr("data/533945/G09-25_533945.shx", b"")
+            archive.writestr("data/533945/KS-META-G09-25_533945.xml", b"")
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(catalog, "ZIP_TAIL_SIZES", (64, 1024)),
+            patch.object(
+                catalog,
+                "fetch_bytes",
+                side_effect=[data.getvalue()[-64:], data.getvalue()[-1024:]],
+            ) as fetch,
+        ):
+            for refresh in (True, False):
+                members = catalog.fetch_mesh_members(url, Path(temp), refresh, 0)
+                self.assertEqual(members, {"533945": member})
+            self.assertEqual(fetch.call_count, 2)
+            fetch.assert_called_with(
+                url, 0, "--range", "-1024", "--max-filesize", "1024"
+            )
+
+    def test_invalid_or_ambiguous_mesh_directory_is_rejected(self):
+        for names in (
+            ["data/533945/KS-META-mesh.xml"],
+            ["data/533948/mesh.shp"],
+            ["data/533945/a.shp", "data/533945/b.shp"],
+        ):
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(ValueError, "2次メッシュ"),
+            ):
+                catalog.mesh_members(names, "data.zip")
+
     def test_extracted_metadata_keeps_dimensions_and_display_details(self):
         html = """<table><tr><th>データ基準年度</th><th>メッシュ番号</th>
         <th>データ形式</th><th>河川名</th><th>測地系</th><th>ファイル容量</th>

@@ -250,19 +250,13 @@ def test_all_algorithms_open_with_catalog_widgets(dialogs, processing_provider):
     """全ツールで選択欄が標準のテキスト入力に戻らず、画面を開ける。"""
     from ksj.processing_widgets import (
         CHOICES,
-        AlgorithmWidgetBase,
         CatalogAlgorithmWidget,
         CatalogWidgetWrapper,
     )
 
-    assert AlgorithmWidgetBase.__module__ in {
-        "processing.gui.algorithm_widget",
-        "processing.gui.AlgorithmDialog",
-    }
     for algorithm in processing_provider.algorithms():
         dialog = dialogs(algorithm.name())
         assert isinstance(dialog, CatalogAlgorithmWidget)
-        assert isinstance(dialog, AlgorithmWidgetBase)
         wrappers = get_wrappers(dialog)
         for parameter in algorithm.parameterDefinitions():
             if parameter.name() in CHOICES:

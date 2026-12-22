@@ -420,18 +420,17 @@ class CatalogAlgorithmWidget(AlgorithmWidgetBase):
         configured = algorithm.create()
         # 4.4 の C++ パネルは widget_type で登録済みのファクトリを参照する。
         # 旧 Python パネルではクラスを直接指定し、ラッパーの所有権を保つ。
+        factory = CatalogWidgetFactory()
         if NATIVE_PANEL:
-            factory = CatalogWidgetFactory()
             metadata = {"widget_type": factory.parameterType()}
         else:
-            factory = None
             metadata = {"class": f"{__name__}.CatalogWidgetWrapper"}
         for parameter in configured.parameterDefinitions():
             if parameter.name() in CHOICES:
                 parameter.setMetadata({"widget_wrapper": metadata})
         # 標準パネルが入力欄を生成する間だけ登録する。
         registry = QgsGui.processingGuiRegistry()
-        registered = factory is not None and registry.addParameterWidgetFactory(factory)
+        registered = NATIVE_PANEL and registry.addParameterWidgetFactory(factory)
         try:
             super().__init__(configured, parent=parent)
         finally:

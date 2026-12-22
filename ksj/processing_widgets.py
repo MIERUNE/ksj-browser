@@ -9,10 +9,14 @@ from qgis.core import (
     QgsProcessingOutputMultipleLayers,
     QgsProviderRegistry,
 )
-from qgis.gui import QgsFileWidget
+from qgis.gui import (
+    QgsFileWidget,
+    QgsGui,
+    QgsProcessingParametersWidget,
+    QgsProcessingParameterWidgetFactoryInterface,
+)
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import QComboBox, QCompleter, QFormLayout, QLabel, QWidget
-from processing.gui.wrappers import WidgetWrapper
 
 from . import catalog, local_storage, zip_scanner
 from .processing_algorithms import scan_layers
@@ -23,8 +27,16 @@ try:
 except ImportError:
     from processing.gui.AlgorithmDialog import AlgorithmDialog as AlgorithmWidgetBase
 
+# 4.4 でパネルが C++ に移行し、processing.gui.wrappers が廃止された。
+NATIVE_PANEL = hasattr(QgsProcessingParametersWidget, "wrapper")
+if NATIVE_PANEL:
+    from qgis.gui import (
+        QgsAbstractProcessingParameterWidgetWrapper as WidgetWrapperBase,
+    )
+else:
+    from processing.gui.wrappers import WidgetWrapper as WidgetWrapperBase
+
 # パラメータ名ごとの画面の種類、参照するカタログ項目、従属する親パラメータ。
-# 画面を開くときにこの表から widget_wrapper メタデータを作る。
 CHOICES = {
     "DATASET_ID": {"kind": "dataset"},
     "CATEGORY": {"kind": "index", "field": "category"},
@@ -277,27 +289,31 @@ class SourceChooser(QWidget):
         )
 
 
-class CatalogWidgetWrapper(WidgetWrapper):
+class CatalogWidgetWrapper(WidgetWrapperBase):
     """CHOICES の設定に従い、表示名で選んだ候補を処理用の値へ変換する。"""
 
-    def createWidget(self, kind, field=None, depends=None):
-        self.kind, self.field, self.depends = kind, field, depends
+    def createWidget(self):
+        choice = CHOICES[self.parameterDefinition().name()]
+        self.kind = choice["kind"]
+        self.field = choice.get("field")
+        self.depends = choice.get("depends")
         self.last_value = None
         self.dataset_id = None
         # kind == "dataset" が読み込み、従属項目へ渡す配布一覧とエラー。
         self.resources, self.error = [], ""
-        if kind == "resource":
+        if self.kind == "resource":
             widget = ResourceChooser()
-        elif kind == "source":
+        elif self.kind == "source":
             widget = SourceChooser()
         else:
-            widget = ChoiceBox(strict=kind in {"dataset", "provider"})
+            widget = ChoiceBox(strict=self.kind in {"dataset", "provider"})
             options = []
-            if kind == "provider":
+            if self.kind == "provider":
                 options = PROVIDER_OPTIONS
-            elif kind in {"dataset", "index"}:
+            elif self.kind in {"dataset", "index"}:
                 options = self.index_options(widget)
-            widget.replace(options, PLACEHOLDERS.get(kind, "すべて"))
+            widget.replace(options, PLACEHOLDERS.get(self.kind, "すべて"))
+        self.widget = widget
         signals = (
             (widget.currentTextChanged, widget.currentIndexChanged)
             if isinstance(widget, ChoiceBox)
@@ -336,6 +352,12 @@ class CatalogWidgetWrapper(WidgetWrapper):
         if self.kind == "dataset":
             self.resources, self.error = load_resources(value)
         self.widgetValueHasChanged.emit(self)
+
+    def widgetValue(self):
+        return self.value()
+
+    def setWidgetValue(self, value, context):
+        self.setValue(value)
 
     def value(self):
         return self.widget.value()
@@ -384,22 +406,37 @@ class CatalogWidgetWrapper(WidgetWrapper):
             self.widget.select(layer["provider"])
 
 
+class CatalogWidgetFactory(QgsProcessingParameterWidgetFactoryInterface):
+    def parameterType(self):
+        return "ksj_catalog_choice"
+
+    def createWidgetWrapper(self, parameter, widget_type):
+        return CatalogWidgetWrapper(parameter, widget_type)
+
+
 class CatalogAlgorithmWidget(AlgorithmWidgetBase):
     def __init__(self, algorithm, parent=None):
         # GUI専用のコピーだけを装飾する。レジストリ・バッチ・モデルの定義を変えない。
         configured = algorithm.create()
+        # 4.4 の C++ パネルは widget_type で登録済みのファクトリを参照する。
+        # 旧 Python パネルではクラスを直接指定し、ラッパーの所有権を保つ。
+        if NATIVE_PANEL:
+            factory = CatalogWidgetFactory()
+            metadata = {"widget_type": factory.parameterType()}
+        else:
+            factory = None
+            metadata = {"class": f"{__name__}.CatalogWidgetWrapper"}
         for parameter in configured.parameterDefinitions():
-            choice = CHOICES.get(parameter.name())
-            if choice:
-                parameter.setMetadata(
-                    {
-                        "widget_wrapper": {
-                            "class": f"{__name__}.CatalogWidgetWrapper",
-                            **choice,
-                        }
-                    }
-                )
-        super().__init__(configured, parent=parent)
+            if parameter.name() in CHOICES:
+                parameter.setMetadata({"widget_wrapper": metadata})
+        # 標準パネルが入力欄を生成する間だけ登録する。
+        registry = QgsGui.processingGuiRegistry()
+        registered = factory is not None and registry.addParameterWidgetFactory(factory)
+        try:
+            super().__init__(configured, parent=parent)
+        finally:
+            if registered:
+                registry.removeParameterWidgetFactory(factory)
 
     def finish(self, successful, result, context, feedback, in_place=False):
         # 画面からの実行に限り、マップレイヤー出力を標準の結果処理で地図へ追加する。

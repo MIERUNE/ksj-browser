@@ -25,7 +25,8 @@ repository=https://github.com/MIERUNE/ksj-browser
 # Recommended items:
 
 hasProcessingProvider=yes
-changelog=1.1.0: Added partial and temporary downloads, direct layer output, and mesh index creation to Processing.
+changelog=1.2.0: Added G09 data with a second-level mesh index and per-mesh downloads, error dialogs when mesh data cannot be downloaded or loaded, and an optional survey on first download.
+    1.1.0: Added partial and temporary downloads, direct layer output, and mesh index creation to Processing.
 
 # Tags are comma separated with spaces allowed
 tags=python, japan, ksj, 国土数値情報, mlit, browser, processing, download, vector, raster, mesh

@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
+import io
 import json
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+import zipfile
 
 # `python scripts/update_catalog.py` でもプラグインと同じ列名定義を使う。
 if not __package__:
@@ -62,6 +64,8 @@ SCRIPT_FIELDS = (
 )
 ERA_START = {"明治": 1867, "大正": 1911, "昭和": 1925, "平成": 1988, "令和": 2018}
 CHALLENGE_MARKER = "アクセスの増加を検知しました"
+# ほとんどの目次は最初の範囲に収まる。北海道などは範囲を広げる。
+ZIP_TAIL_SIZES = (128 * 1024, 1024 * 1024, 4 * 1024 * 1024)
 
 
 class Element:
@@ -400,36 +404,81 @@ def decode_html(raw, url):
     return first_decoded
 
 
+def fetch_bytes(url, request_delay, *options):
+    # 巡回は逐次実行し、公式サイトへの各リクエスト前に間隔を空ける。
+    time.sleep(request_delay)
+    return subprocess.run(
+        [
+            "curl",
+            "-L",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--retry",
+            "2",
+            "--max-time",
+            "90",
+            *options,
+            url,
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
 def fetch_page(url, cache_dir, refresh=False, request_delay=1.0):
     """curlの証明書検証と再試行を使う。HTMLのみ保存し、配布ZIPは取得しない。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / (hashlib.sha256(url.encode()).hexdigest() + ".html")
     if refresh or not path.exists():
-        # 巡回は逐次実行し、公式サイトへの各リクエスト前に間隔を空ける。
-        time.sleep(request_delay)
-        result = subprocess.run(
-            [
-                "curl",
-                "-L",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--retry",
-                "2",
-                "--max-time",
-                "90",
-                url,
-            ],
-            capture_output=True,
-            check=True,
-        )
-        raw = result.stdout
+        raw = fetch_bytes(url, request_delay)
         decoded = decode_html(raw, url)
         if CHALLENGE_MARKER in decoded:
             raise ValueError(f"公開元の画像認証が必要です: {url}")
         path.write_bytes(raw)
         return decoded
     return decode_html(path.read_bytes(), url)
+
+
+def mesh_members(names, url):
+    """G09 の目次から2次メッシュ番号と実際のレイヤーのパスを対応付ける。"""
+    members = {}
+    for name in names:
+        path = Path(name)
+        if path.suffix.lower() not in {".shp", ".geojson", ".xml", ".gml"}:
+            continue
+        if path.name.upper().startswith("KS-META-"):
+            continue
+        code = path.parent.name
+        if not re.fullmatch(r"[0-9]{2}[0-7][0-9][0-7]{2}", code) or code in members:
+            raise ValueError(f"2次メッシュを識別できません: {url} / {name}")
+        members[code] = name
+    if not members:
+        raise ValueError(f"2次メッシュがありません: {url}")
+    return members
+
+
+def fetch_mesh_members(url, cache_dir, refresh, request_delay):
+    """ZIP末尾の中央ディレクトリだけを読み、展開せずに目次をキャッシュする。"""
+    path = cache_dir / (hashlib.sha256(url.encode()).hexdigest() + ".members.json")
+    if not refresh and path.exists():
+        return mesh_members(json.loads(path.read_text(encoding="utf-8")), url)
+    for size in ZIP_TAIL_SIZES:
+        tail = fetch_bytes(
+            url, request_delay, "--range", f"-{size}", "--max-filesize", str(size)
+        )
+        try:
+            with zipfile.ZipFile(io.BytesIO(tail)) as archive:
+                names = archive.namelist()
+        except (zipfile.BadZipFile, ValueError):
+            # 目次の先頭が取得範囲外にある場合、Python 3.9 は負の seek で ValueError。
+            if len(tail) < size:
+                break
+            continue
+        members = mesh_members(names, url)
+        write_json(path, names)
+        return members
+    raise ValueError(f"ZIPの目次を読み込めません: {url}")
 
 
 def crawl(cache_dir, refresh=False, retry_failed=False, request_delay=1.0):
@@ -454,6 +503,11 @@ def crawl(cache_dir, refresh=False, retry_failed=False, request_delay=1.0):
                 if retry_failed and CHALLENGE_MARKER in html:
                     html = fetch_page(url, cache_dir, True, request_delay)
                 page = parse_page(html, url)
+                if product_key(url).endswith("/KsjTmplt-G09.html"):
+                    for resource in page["resources"]:
+                        resource["mesh_members"] = fetch_mesh_members(
+                            resource["url"], cache_dir, refresh, request_delay
+                        )
                 for script in page["scripts"]:
                     rows = parse_script_data(
                         fetch_page(script, cache_dir, refresh, request_delay), url

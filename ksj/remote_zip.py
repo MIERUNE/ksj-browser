@@ -198,6 +198,12 @@ def _start_range_request(job):
         status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         if status is None or 300 <= status < 400:
             return
+        if status in {404, 410}:
+            fail(
+                f"配布元にファイルが見つかりません（HTTP {status}）。"
+                "別の形式を選ぶか、公式サイトで配布状況を確認してください。"
+            )
+            return
         if status in RETRYABLE_HTTP_STATUSES:
             fail(
                 f"配布サーバーで一時的なエラーが発生しました（HTTP {status}）。"

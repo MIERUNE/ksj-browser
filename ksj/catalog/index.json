@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-10-20T20:47:51.526471+00:00",
+  "generated_at": "2026-12-22T01:49:04.783856+00:00",
   "sources": {
     "現行形式": "https://nlftp.mlit.go.jp/ksj/",
     "JPGIS1.0（XML）": "https://nlftp.mlit.go.jp/ksj/jpgis/jpgis_datalist.html",
     "旧統一フォーマット（シェープ・XML）": "https://nlftp.mlit.go.jp/ksj/gmlold/index.html",
     "旧統一フォーマット（TXT・CSV）": "https://nlftp.mlit.go.jp/ksj/old/old_datalist.html"
   },
-  "dataset_count": 347,
-  "page_count": 511,
-  "resource_count": 58101,
+  "dataset_count": 348,
+  "page_count": 512,
+  "resource_count": 58242,
   "datasets": [
     {
       "id": "gml_datalist_KsjTmplt-C23",
@@ -129,6 +129,17 @@
       "license": "CC_BY_4.0",
       "edition": "現行形式",
       "resource_count": 168,
+      "page_count": 1,
+      "issues": {}
+    },
+    {
+      "id": "gml_datalist_KsjTmplt-G09-2025",
+      "title": "0次谷等AI抽出情報（ポリゴン）",
+      "category": "地形",
+      "source_url": "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-G09-2025.html",
+      "license": "CC_BY_4.0",
+      "edition": "現行形式",
+      "resource_count": 141,
       "page_count": 1,
       "issues": {}
     },
@@ -4421,6 +4432,10 @@
     },
     "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-G08-2015.html": {
       "resource_count": 47,
+      "scripts": []
+    },
+    "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-G09-2025.html": {
+      "resource_count": 141,
       "scripts": []
     },
     "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-L01-2006.html": {

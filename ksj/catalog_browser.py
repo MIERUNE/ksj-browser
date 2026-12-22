@@ -271,9 +271,12 @@ class KsjResourceGroupItem(QgsDataCollectionItem):
         super().__init__(parent, name, path)
         self.resources = resources
         self.dimensions = dimensions
-        # 索引は年度単位で作る。判定は項目の生成時に1回だけ行う。
-        self.has_mesh = dimension == "year" and any(
-            catalog.mesh_code(r) for r in resources
+        self.dimension = dimension
+        self.has_mesh = (
+            dimension == "year" and any(catalog.mesh_code(r) for r in resources)
+        ) or (
+            dimension in {"year", "region"}
+            and any(r.get("mesh_members") for r in resources)
         )
         self.setIcon(browser_icon("year" if dimension == "year" else "region"))
         tooltip = f"{name}\n配布ファイル: {len(resources):,}件"
@@ -294,12 +297,15 @@ class KsjResourceGroupItem(QgsDataCollectionItem):
         return [action]
 
     def add_index(self):
-        # メニューとダブルクリックからGUIスレッドで実行する。年度の親は常にデータセット。
-        add_mesh_index(f"{self.parent().name()} {self.name()}", self.resources)
+        year = self.parent() if self.dimension == "region" else self
+        title = f"{year.parent().name()} {year.name()}"
+        if self.dimension == "region":
+            title += f" {self.name()}"
+        add_mesh_index(title, self.resources)
 
 
 class KsjMeshIndexItem(QgsDataItem):
-    """年度の先頭に表示する、メッシュ索引を追加する操作項目。"""
+    """年度・地域の先頭に表示する、メッシュ索引を追加する操作項目。"""
 
     def __init__(self, parent):
         super().__init__(
@@ -310,7 +316,7 @@ class KsjMeshIndexItem(QgsDataItem):
         )
         self.setIcon(browser_icon("mesh-index"))
         self.setToolTip(
-            "ダブルクリックで、この年度の配布メッシュの枠と番号を地図に追加します。"
+            "ダブルクリックで、収録されているメッシュの枠と番号を地図に追加します。"
         )
         self.setState(QgsDataItem.State.Populated)
 
